@@ -1,0 +1,1385 @@
+import {
+  firebaseConfig,
+  OWNER_UID
+} from "./firebase-config.js";
+
+/* ======================================
+   ОСНОВНЫЕ ПЕРЕМЕННЫЕ
+====================================== */
+
+const $ = (id) => document.getElementById(id);
+
+let auth = null;
+let db = null;
+
+let authSDK = null;
+let firestore = null;
+
+let currentUser = null;
+let tracks = [];
+
+let activeTab = "new";
+let studioMode = "single";
+
+let selectedGroup = null;
+let editingTrack = null;
+
+let visibleCount = 20;
+let loading = true;
+let loadError = false;
+let busy = false;
+
+let toastTimer;
+
+const SDK = "https://www.gstatic.com/firebasejs/13.5.1";
+
+/* ======================================
+   ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+====================================== */
+
+function isOwner() {
+  return Boolean(
+    currentUser &&
+    OWNER_UID &&
+    currentUser.uid === OWNER_UID
+  );
+}
+
+function createElement(tag, className = "", text = "") {
+  const element = document.createElement(tag);
+
+  if (className) {
+    element.className = className;
+  }
+
+  element.textContent = text;
+
+  return element;
+}
+
+function notify(message) {
+  clearTimeout(toastTimer);
+
+  if ($("studioDialog").open) {
+    $("studioMessage").textContent = message;
+    return;
+  }
+
+  $("toast").textContent = message;
+  $("toast").hidden = false;
+
+  toastTimer = setTimeout(() => {
+    $("toast").hidden = true;
+  }, 3500);
+}
+
+function showStatus(message = "") {
+  $("status").hidden = !message;
+  $("status").textContent = message;
+}
+
+function safeUrl(value) {
+  if (typeof value !== "string" || !value.trim()) {
+    return "";
+  }
+
+  try {
+    const url = new URL(value.trim());
+
+    return url.protocol === "https:" ? url.href : "";
+  } catch {
+    return "";
+  }
+}
+
+function showCover(container, url) {
+  container.replaceChildren();
+
+  const placeholder = createElement("span", "", "TG.");
+
+  container.append(placeholder);
+
+  const validUrl = safeUrl(url);
+
+  if (!validUrl) return;
+
+  const image = new Image();
+
+  image.alt = "";
+  image.loading = "lazy";
+  image.referrerPolicy = "no-referrer";
+
+  image.onerror = () => {
+    image.remove();
+  };
+
+  image.src = validUrl;
+
+  container.append(image);
+}
+
+function trackWord(number) {
+  const last = number % 10;
+  const lastTwo = number % 100;
+
+  if (lastTwo >= 11 && lastTwo <= 14) {
+    return "треков";
+  }
+
+  if (last === 1) return "трек";
+
+  if (last >= 2 && last <= 4) return "трека";
+
+  return "треков";
+}
+
+function countText(number) {
+  return `${number} ${trackWord(number)}`;
+}
+
+function timestampToNumber(value) {
+  if (!value) return 0;
+
+  if (typeof value.toMillis === "function") {
+    return value.toMillis();
+  }
+
+  if (typeof value === "number") {
+    return value < 100000000000
+      ? value * 1000
+      : value;
+  }
+
+  if (typeof value === "string") {
+    const parts = value.match(/^(\d{2})\.(\d{2})\.(\d{4})$/);
+
+    if (parts) {
+      return new Date(
+        Number(parts[3]),
+        Number(parts[2]) - 1,
+        Number(parts[1])
+      ).getTime();
+    }
+  }
+
+  const parsed = new Date(value).getTime();
+
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function formatDate(timestamp) {
+  if (!timestamp) return "Дата не указана";
+
+  return new Date(timestamp).toLocaleDateString("ru-RU");
+}
+
+/* ======================================
+   СОВМЕСТИМОСТЬ СО СТАРЫМИ ПЕСНЯМИ
+====================================== */
+
+const aliases = {
+  title: ["title", "name", "trackName", "songTitle"],
+  artist: ["artist", "author", "performer", "artistName"],
+  lyrics: ["lyrics", "text", "songText", "trackText"],
+  cover: ["cover", "coverUrl", "image", "imageUrl"],
+  listenUrl: ["listenUrl", "link", "url", "musicUrl"],
+  album: ["album", "albumName"],
+  trackNumber: ["trackNumber", "number"],
+  popular: ["popular", "isPopular"]
+};
+
+function readField(data, field) {
+  const keys = aliases[field];
+
+  for (const key of keys) {
+    if (data[key] !== undefined && data[key] !== null) {
+      return data[key];
+    }
+  }
+
+  return "";
+}
+
+function getOriginalKey(data, field) {
+  return aliases[field].find(key =>
+    Object.prototype.hasOwnProperty.call(data, key)
+  ) || aliases[field][0];
+}
+
+function normalizeTrack(documentSnapshot) {
+  const data = documentSnapshot.data();
+
+  const title = readField(data, "title");
+  const artist = readField(data, "artist");
+
+  return {
+    id: documentSnapshot.id,
+
+    raw: data,
+
+    title: String(title || "Без названия"),
+
+    artist: String(artist || "Неизвестный исполнитель"),
+
+    lyrics: String(readField(data, "lyrics") || ""),
+
+    cover: String(readField(data, "cover") || ""),
+
+    listenUrl: String(readField(data, "listenUrl") || ""),
+
+    album: String(readField(data, "album") || "").trim(),
+
+    trackNumber: Number(readField(data, "trackNumber")) || 0,
+
+    popular: readField(data, "popular") === true,
+
+    views: Number(
+      data.views ?? data.plays ?? data.rating ?? 0
+    ) || 0,
+
+    createdAt: timestampToNumber(
+      data.createdAt ??
+      data.publishedAt ??
+      data.date ??
+      data.timestamp
+    )
+  };
+}
+
+/* ======================================
+   FIREBASE
+====================================== */
+
+async function initializeFirebase() {
+  const configured = Boolean(
+    firebaseConfig.apiKey &&
+    firebaseConfig.projectId &&
+    firebaseConfig.authDomain &&
+    firebaseConfig.appId
+  );
+
+  if (!configured) {
+    loading = false;
+
+    showStatus(
+      "Режим предварительного просмотра. " +
+      "Firebase ещё не подключён."
+    );
+
+    $("loginBtn").disabled = true;
+
+    renderFeed();
+
+    return;
+  }
+
+  try {
+    const [appSDK, authModule, dbModule] =
+      await Promise.all([
+        import(`${SDK}/firebase-app.js`),
+        import(`${SDK}/firebase-auth.js`),
+        import(`${SDK}/firebase-firestore.js`)
+      ]);
+
+    authSDK = authModule;
+    firestore = dbModule;
+
+    const app = appSDK.initializeApp(firebaseConfig);
+
+    auth = authSDK.getAuth(app);
+
+    db = firestore.getFirestore(app);
+
+    authSDK.onAuthStateChanged(auth, (user) => {
+      currentUser = user;
+
+      updateProfileUI();
+    });
+
+    subscribeToTracks();
+
+  } catch (error) {
+    console.error(error);
+
+    loading = false;
+    loadError = true;
+
+    showStatus(
+      "Не удалось подключить Firebase. " +
+      "Проверь настройки и интернет-соединение."
+    );
+
+    renderFeed();
+  }
+}
+
+/* ======================================
+   ПОЛУЧЕНИЕ ПЕСЕН
+====================================== */
+
+function subscribeToTracks() {
+  const tracksRef = firestore.collection(db, "tracks");
+
+  firestore.onSnapshot(
+    tracksRef,
+
+    (snapshot) => {
+      const updatedTracks = snapshot.docs.map(normalizeTrack);
+
+      tracks = updatedTracks.sort(
+        (a, b) => b.createdAt - a.createdAt
+      );
+
+      loading = false;
+      loadError = false;
+
+      showStatus("");
+
+      renderFeed();
+
+      if (
+        $("studioDialog").open &&
+        studioMode === "posts" &&
+        isOwner()
+      ) {
+        renderPublications();
+      }
+    },
+
+    (error) => {
+      console.error(error);
+
+      loading = false;
+      loadError = true;
+
+      showStatus(
+        "Не удалось загрузить песни. " +
+        "Проверь правила чтения коллекции tracks."
+      );
+
+      renderFeed();
+    }
+  );
+}
+
+/* ======================================
+   АВТОРИЗАЦИЯ GOOGLE
+====================================== */
+
+$("loginBtn").addEventListener("click", async () => {
+  if (!auth || !authSDK) {
+    notify("Сначала подключи Firebase.");
+    return;
+  }
+
+  try {
+    $("loginBtn").disabled = true;
+
+    const provider = new authSDK.GoogleAuthProvider();
+
+    await authSDK.signInWithPopup(auth, provider);
+
+    notify("Вы успешно вошли.");
+
+  } catch (error) {
+    console.error(error);
+
+    const messages = {
+      "auth/popup-closed-by-user": "Окно входа закрыто.",
+      "auth/popup-blocked": "Разреши всплывающие окна.",
+      "auth/unauthorized-domain":
+        "Добавь домен сайта в Firebase Authentication.",
+      "auth/operation-not-allowed":
+        "Включи авторизацию через Google в Firebase."
+    };
+
+    notify(messages[error.code] || "Ошибка входа через Google.");
+
+  } finally {
+    $("loginBtn").disabled = false;
+  }
+});
+
+async function logout() {
+  if (!auth) return;
+
+  try {
+    await authSDK.signOut(auth);
+
+    notify("Вы вышли из аккаунта.");
+
+  } catch (error) {
+    console.error(error);
+
+    notify("Не удалось выйти из аккаунта.");
+  }
+}
+
+/* ======================================
+   ПРОФИЛЬ
+====================================== */
+
+function updateProfileUI() {
+  const loggedIn = Boolean(currentUser);
+
+  $("loginBtn").hidden = loggedIn;
+  $("profileBtn").hidden = !loggedIn;
+
+  closeProfileMenu();
+
+  document.querySelectorAll(".owner-only").forEach(element => {
+    element.hidden = !isOwner();
+  });
+
+  if (!isOwner() && $("studioDialog").open) {
+    $("studioDialog").close();
+    $("trackForm").reset();
+
+    editingTrack = null;
+  }
+
+  if (!loggedIn) {
+    $("profileDialog").close();
+    $("settingsDialog").close();
+
+    return;
+  }
+
+  const name = currentUser.displayName || "Пользователь";
+
+  const initial = name.trim().charAt(0).toUpperCase() || "T";
+
+  const role = isOwner() ? "Владелец" : "Слушатель";
+
+  $("profileBtn").textContent = initial;
+  $("profileAvatar").textContent = initial;
+
+  $("userName").textContent = name;
+  $("userRole").textContent = role;
+
+  $("profileName").textContent = name;
+  $("profileEmail").textContent = currentUser.email || "";
+  $("profileRole").textContent = role;
+  $("profileUid").textContent = currentUser.uid;
+
+  renderFeed();
+}
+
+function closeProfileMenu() {
+  $("profileMenu").hidden = true;
+
+  $("profileBtn").setAttribute("aria-expanded", "false");
+}
+
+$("profileBtn").addEventListener("click", () => {
+  $("profileMenu").hidden = !$("profileMenu").hidden;
+
+  $("profileBtn").setAttribute(
+    "aria-expanded",
+    String(!$("profileMenu").hidden)
+  );
+});
+
+document.addEventListener("click", (event) => {
+  if (!event.target.closest(".account")) {
+    closeProfileMenu();
+  }
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    closeProfileMenu();
+  }
+});
+
+$("profileMenu").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-action]");
+
+  if (!button) return;
+
+  closeProfileMenu();
+
+  switch (button.dataset.action) {
+    case "home":
+      $("searchInput").value = "";
+      switchTab("new");
+      $("feed").scrollIntoView();
+      break;
+
+    case "profile":
+      $("profileDialog").showModal();
+      break;
+
+    case "settings":
+      $("settingsDialog").showModal();
+      break;
+
+    case "studio":
+      openStudio("single");
+      break;
+
+    case "posts":
+      openStudio("posts");
+      break;
+
+    case "logout":
+      logout();
+      break;
+  }
+});
+
+/* ======================================
+   КАРТОЧКИ
+====================================== */
+
+function createCard({
+  title,
+  artist,
+  date,
+  cover,
+  onClick,
+  artistCard = false
+}) {
+  const card = createElement(
+    "button",
+    artistCard ? "music-card artist-card" : "music-card"
+  );
+
+  card.type = "button";
+
+  const coverContainer = createElement("span", "card-cover");
+
+  showCover(coverContainer, cover);
+
+  const arrow = createElement("span", "card-arrow", "↗");
+
+  arrow.setAttribute("aria-hidden", "true");
+
+  coverContainer.append(arrow);
+
+  const titleElement = createElement(
+    "span",
+    "card-title",
+    title
+  );
+
+  titleElement.title = title;
+
+  const artistElement = createElement(
+    "span",
+    "card-artist",
+    artist
+  );
+
+  const dateElement = createElement(
+    "span",
+    "card-date",
+    date
+  );
+
+  card.append(
+    coverContainer,
+    titleElement,
+    artistElement,
+    dateElement
+  );
+
+  card.addEventListener("click", onClick);
+
+  return card;
+}
+
+/* ======================================
+   АЛЬБОМЫ И ИСПОЛНИТЕЛИ
+====================================== */
+
+function albumKey(track) {
+  return JSON.stringify([
+    track.artist.trim().toLowerCase(),
+    track.album.trim().toLowerCase()
+  ]);
+}
+
+function artistKey(track) {
+  return track.artist.trim().toLowerCase();
+}
+
+function groupTracks(list, type) {
+  const groups = new Map();
+
+  for (const track of list) {
+    if (type === "albums" && !track.album) {
+      continue;
+    }
+
+    const key = type === "albums"
+      ? albumKey(track)
+      : artistKey(track);
+
+    if (!groups.has(key)) {
+      groups.set(key, {
+        key,
+        title: type === "albums" ? track.album : track.artist,
+        artist: track.artist,
+        cover: track.cover,
+        tracks: []
+      });
+    }
+
+    const group = groups.get(key);
+
+    group.tracks.push(track);
+
+    if (!group.cover && track.cover) {
+      group.cover = track.cover;
+    }
+  }
+
+  return Array.from(groups.values());
+}
+
+function selectGroup(group) {
+  selectedGroup = {
+    key: group.key,
+    title: group.title
+  };
+
+  $("searchInput").value = "";
+
+  visibleCount = 20;
+
+  renderFeed();
+
+  $("feed").scrollIntoView();
+}
+
+$("backBtn").addEventListener("click", () => {
+  selectedGroup = null;
+
+  visibleCount = 20;
+
+  renderFeed();
+});
+
+/* ======================================
+   ЛЕНТА
+====================================== */
+
+function switchTab(tab) {
+  activeTab = tab;
+  selectedGroup = null;
+  visibleCount = 20;
+
+  document.querySelectorAll("#feedTabs .tab").forEach(button => {
+    const selected = button.dataset.tab === tab;
+
+    button.classList.toggle("active", selected);
+
+    button.setAttribute("aria-pressed", String(selected));
+  });
+
+  renderFeed();
+}
+
+$("feedTabs").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-tab]");
+
+  if (!button) return;
+
+  switchTab(button.dataset.tab);
+});
+
+$("searchInput").addEventListener("input", () => {
+  visibleCount = 20;
+
+  renderFeed();
+});
+
+$("loadMore").addEventListener("click", () => {
+  visibleCount += 20;
+
+  renderFeed();
+});
+
+function renderFeed() {
+  const grid = $("musicGrid");
+
+  grid.replaceChildren();
+
+  $("emptyState").hidden = true;
+  $("loadMore").hidden = true;
+  $("selection").hidden = !selectedGroup;
+
+  if (loading) {
+    $("trackCount").textContent = "Загрузка…";
+    return;
+  }
+
+  if (loadError) {
+    $("trackCount").textContent = "Нет данных";
+    return;
+  }
+
+  const search = $("searchInput").value
+    .trim()
+    .toLowerCase();
+
+  let filtered = tracks.filter(track => {
+    const searchable = [
+      track.title,
+      track.artist,
+      track.album
+    ].join(" ").toLowerCase();
+
+    return searchable.includes(search);
+  });
+
+  if (activeTab === "popular") {
+    filtered = filtered
+      .filter(track => track.popular || track.views > 0)
+      .sort((a, b) =>
+        Number(b.popular) - Number(a.popular) ||
+        b.views - a.views ||
+        b.createdAt - a.createdAt
+      );
+  }
+
+  if (activeTab === "singles") {
+    filtered = filtered.filter(track => !track.album);
+  }
+
+  if (activeTab === "albums") {
+    filtered = filtered.filter(track => track.album);
+  }
+
+  if (selectedGroup) {
+    $("selectionTitle").textContent = selectedGroup.title;
+
+    filtered = filtered.filter(track => {
+      const key = activeTab === "albums"
+        ? albumKey(track)
+        : artistKey(track);
+
+      return key === selectedGroup.key;
+    });
+
+    if (activeTab === "albums") {
+      filtered.sort((a, b) =>
+        (a.trackNumber || 1000) - (b.trackNumber || 1000)
+      );
+    }
+  }
+
+  $("trackCount").textContent = countText(filtered.length);
+
+  const grouped =
+    !selectedGroup &&
+    (activeTab === "albums" || activeTab === "artists");
+
+  const items = grouped
+    ? groupTracks(filtered, activeTab)
+    : filtered;
+
+  if (!items.length) {
+    $("emptyState").hidden = false;
+
+    if (!tracks.length) {
+      $("emptyTitle").textContent = "0 треков";
+
+      $("emptyText").textContent =
+        "Здесь пока звучит тишина.\nПервые тексты скоро появятся.";
+
+    } else {
+      $("emptyTitle").textContent = search
+        ? "Ничего не найдено"
+        : "Пока нет публикаций";
+
+      $("emptyText").textContent = search
+        ? "Попробуйте другое название или исполнителя."
+        : "В этом разделе пока нет подходящих песен.";
+    }
+
+    $("firstTrackBtn").hidden = !isOwner() || tracks.length > 0;
+
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+
+  items.slice(0, visibleCount).forEach(item => {
+    let card;
+
+    if (grouped) {
+      card = createCard({
+        title: item.title,
+
+        artist: activeTab === "albums"
+          ? item.artist
+          : countText(item.tracks.length),
+
+        date: activeTab === "albums"
+          ? countText(item.tracks.length)
+          : "Исполнитель",
+
+        cover: item.cover,
+
+        artistCard: activeTab === "artists",
+
+        onClick: () => selectGroup(item)
+      });
+
+    } else {
+      card = createCard({
+        title: item.title,
+        artist: item.artist,
+        date: formatDate(item.createdAt),
+        cover: item.cover,
+
+        onClick: () => openTrack(item)
+      });
+    }
+
+    fragment.append(card);
+  });
+
+  grid.append(fragment);
+
+  $("loadMore").hidden = items.length <= visibleCount;
+}
+
+/* ======================================
+   ПРОСМОТР ТЕКСТА
+====================================== */
+
+function openTrack(track) {
+  $("trackTitle").textContent = track.title;
+  $("trackArtist").textContent = track.artist;
+
+  $("trackDate").textContent = formatDate(track.createdAt);
+
+  $("trackType").textContent = track.album
+    ? `Альбом · ${track.album}`
+    : "Сингл";
+
+  $("trackLyrics").textContent =
+    track.lyrics || "Текст пока не добавлен.";
+
+  showCover($("trackCover"), track.cover);
+
+  const url = safeUrl(track.listenUrl);
+
+  $("listenLink").hidden = !url;
+
+  if (url) {
+    $("listenLink").href = url;
+  } else {
+    $("listenLink").removeAttribute("href");
+  }
+
+  $("trackDialog").showModal();
+
+  $("trackDialog").scrollTop = 0;
+}
+
+/* ======================================
+   СТУДИЯ ВЛАДЕЛЬЦА
+====================================== */
+
+function openStudio(mode = "single") {
+  if (!isOwner()) {
+    notify("Доступ есть только у владельца.");
+    return;
+  }
+
+  if (busy) return;
+
+  setStudioMode(mode);
+
+  $("studioDialog").showModal();
+
+  $("studioDialog").scrollTop = 0;
+}
+
+function setStudioMode(mode) {
+  if (!isOwner() || busy) return;
+
+  studioMode = mode;
+  editingTrack = null;
+
+  $("trackForm").reset();
+
+  $("studioMessage").textContent = "";
+
+  $("cancelEdit").hidden = true;
+  $("trackForm").hidden = mode === "posts";
+  $("publications").hidden = mode !== "posts";
+
+  const isAlbum = mode === "album";
+
+  $("albumField").hidden = !isAlbum;
+  $("numberField").hidden = !isAlbum;
+  $("albumHint").hidden = !isAlbum;
+
+  $("albumInput").required = isAlbum;
+  $("numberInput").required = isAlbum;
+
+  $("formTitle").textContent = isAlbum
+    ? "Добавить трек в альбом"
+    : "Новый трек";
+
+  $("publishBtn").textContent = isAlbum
+    ? "Добавить в альбом ↗"
+    : "Опубликовать трек ↗";
+
+  showCover($("coverPreview"), "");
+
+  document.querySelectorAll("#studioTabs .tab").forEach(button => {
+    button.classList.toggle(
+      "active",
+      button.dataset.studio === mode
+    );
+  });
+
+  if (mode === "posts") {
+    renderPublications();
+  }
+}
+
+$("studioTabs").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-studio]");
+
+  if (!button || !isOwner() || busy) return;
+
+  setStudioMode(button.dataset.studio);
+});
+
+$("firstTrackBtn").addEventListener("click", () => {
+  openStudio("single");
+});
+
+$("coverInput").addEventListener("input", () => {
+  showCover(
+    $("coverPreview"),
+    $("coverInput").value
+  );
+});
+
+/* ======================================
+   ПОДГОТОВКА ДАННЫХ
+====================================== */
+
+function getFormData() {
+  const title = $("titleInput").value.trim();
+  const artist = $("artistInput").value.trim();
+
+  const lyrics = $("lyricsInput").value.trim();
+
+  const cover = $("coverInput").value.trim();
+  const listenUrl = $("listenInput").value.trim();
+
+  const isAlbum = studioMode === "album";
+
+  const album = isAlbum
+    ? $("albumInput").value.trim()
+    : "";
+
+  const trackNumber = isAlbum
+    ? Number($("numberInput").value)
+    : 0;
+
+  if (!title || !artist || !lyrics) {
+    throw new Error(
+      "Заполни название, исполнителя и текст песни."
+    );
+  }
+
+  if (isAlbum && !album) {
+    throw new Error("Укажи название альбома.");
+  }
+
+  if (cover && !safeUrl(cover)) {
+    throw new Error(
+      "Для обложки нужна корректная HTTPS-ссылка."
+    );
+  }
+
+  if (listenUrl && !safeUrl(listenUrl)) {
+    throw new Error(
+      "Для прослушивания нужна корректная HTTPS-ссылка."
+    );
+  }
+
+  return {
+    title,
+    artist,
+    lyrics,
+    cover,
+    listenUrl,
+    album,
+    trackNumber,
+    popular: $("popularInput").checked
+  };
+}
+
+/* ======================================
+   СОХРАНЕНИЕ ИЗМЕНЕНИЙ
+====================================== */
+
+function buildUpdateData(original, values) {
+  const patch = {};
+
+  for (const [field, value] of Object.entries(values)) {
+    const key = getOriginalKey(original.raw, field);
+
+    const oldValue = readField(original.raw, field);
+
+    const exists = Object.prototype.hasOwnProperty.call(
+      original.raw,
+      key
+    );
+
+    if (!exists && (
+      value === "" ||
+      value === false ||
+      value === 0
+    )) {
+      continue;
+    }
+
+    if (exists && typeof oldValue !== typeof value) {
+      throw new Error(
+        `Поле ${key} имеет другой формат. ` +
+        "Сначала проверь структуру старой песни."
+      );
+    }
+
+    if (value !== oldValue) {
+      patch[key] = value;
+    }
+  }
+
+  return patch;
+}
+
+$("trackForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+
+  if (!isOwner() || !db || busy) {
+    return;
+  }
+
+  busy = true;
+
+  $("publishBtn").disabled = true;
+
+  $("studioMessage").textContent = "Сохранение…";
+
+  try {
+    const data = getFormData();
+
+    const edited = editingTrack;
+
+    if (edited) {
+      const ref = firestore.doc(db, "tracks", edited.id);
+
+      const patch = buildUpdateData(edited, data);
+
+      if (Object.keys(patch).length) {
+        await firestore.updateDoc(ref, patch);
+      }
+
+    } else {
+      await firestore.addDoc(
+        firestore.collection(db, "tracks"),
+
+        {
+          ...data,
+
+          createdAt: firestore.serverTimestamp()
+        }
+      );
+    }
+
+    busy = false;
+
+    if (!isOwner()) return;
+
+    if (!edited && studioMode === "album") {
+      setStudioMode("album");
+
+      $("artistInput").value = data.artist;
+      $("albumInput").value = data.album;
+      $("coverInput").value = data.cover;
+
+      $("numberInput").value = data.trackNumber + 1;
+
+      showCover($("coverPreview"), data.cover);
+
+      $("studioMessage").textContent =
+        "Трек добавлен. Можно добавить следующую песню.";
+
+      $("titleInput").focus();
+
+    } else {
+      setStudioMode("posts");
+
+      $("studioMessage").textContent = edited
+        ? "Изменения сохранены."
+        : "Трек опубликован.";
+    }
+
+  } catch (error) {
+    console.error(error);
+
+    $("studioMessage").textContent =
+      error.code === "permission-denied"
+        ? "Нет разрешения на запись. Проверь UID и Firestore Rules."
+        : error.code
+          ? "Не удалось сохранить песню. Проверь соединение и настройки."
+          : error.message;
+
+  } finally {
+    busy = false;
+
+    $("publishBtn").disabled = false;
+  }
+});
+
+/* ======================================
+   МОИ ПУБЛИКАЦИИ
+====================================== */
+
+function renderPublications() {
+  if (!isOwner()) return;
+
+  const container = $("publications");
+
+  container.replaceChildren();
+
+  if (!tracks.length) {
+    container.append(
+      createElement("p", "muted", "Публикаций пока нет.")
+    );
+
+    return;
+  }
+
+  for (const track of tracks) {
+    const row = createElement("div", "publication");
+
+    const info = createElement("div", "publication-info");
+
+    const title = createElement("strong", "", track.title);
+
+    const artist = createElement(
+      "p",
+      "",
+      `${track.artist} · ${formatDate(track.createdAt)}`
+    );
+
+    info.append(title, artist);
+
+    const actions = createElement("div", "publication-actions");
+
+    const edit = createElement(
+      "button",
+      "",
+      "Редактировать"
+    );
+
+    const remove = createElement(
+      "button",
+      "danger-text",
+      "Удалить"
+    );
+
+    edit.addEventListener("click", () => {
+      editTrack(track);
+    });
+
+    remove.addEventListener("click", () => {
+      deleteTrack(track);
+    });
+
+    actions.append(edit, remove);
+
+    row.append(info, actions);
+
+    container.append(row);
+  }
+}
+
+/* ======================================
+   РЕДАКТИРОВАНИЕ
+====================================== */
+
+function editTrack(track) {
+  if (!isOwner() || busy) return;
+
+  const mode = track.album ? "album" : "single";
+
+  setStudioMode(mode);
+
+  editingTrack = track;
+
+  $("formTitle").textContent = "Редактирование трека";
+
+  $("titleInput").value = readField(track.raw, "title");
+
+  $("artistInput").value = readField(track.raw, "artist");
+
+  $("lyricsInput").value = track.lyrics;
+  $("coverInput").value = track.cover;
+  $("listenInput").value = track.listenUrl;
+
+  $("albumInput").value = track.album;
+
+  $("numberInput").value = track.trackNumber || 1;
+
+  $("popularInput").checked = track.popular;
+
+  $("publishBtn").textContent = "Сохранить изменения";
+
+  $("cancelEdit").hidden = false;
+
+  showCover($("coverPreview"), track.cover);
+
+  $("studioDialog").scrollTop = 0;
+}
+
+$("cancelEdit").addEventListener("click", () => {
+  setStudioMode("posts");
+});
+
+/* ======================================
+   УДАЛЕНИЕ
+====================================== */
+
+async function deleteTrack(track) {
+  if (!isOwner() || !db || busy) return;
+
+  const confirmed = window.confirm(
+    `Удалить песню «${track.title}»?\n\n` +
+    "Это действие нельзя отменить."
+  );
+
+  if (!confirmed) return;
+
+  busy = true;
+
+  try {
+    const ref = firestore.doc(db, "tracks", track.id);
+
+    await firestore.deleteDoc(ref);
+
+    notify("Песня удалена.");
+
+  } catch (error) {
+    console.error(error);
+
+    notify("Не удалось удалить песню. Проверь права доступа.");
+
+  } finally {
+    busy = false;
+  }
+}
+
+/* ======================================
+   НАСТРОЙКИ
+====================================== */
+
+function getSetting(key, fallback) {
+  try {
+    return localStorage.getItem(key) || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveSetting(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    console.warn("Хранилище браузера недоступно.");
+  }
+}
+
+function applySettings() {
+  const size = getSetting("temagas-font", "19");
+
+  const safeSize = ["16", "19", "23", "27"].includes(size)
+    ? size
+    : "19";
+
+  $("fontSize").value = safeSize;
+
+  document.documentElement.style.setProperty(
+    "--lyrics-size",
+    `${safeSize}px`
+  );
+
+  const reduced = getSetting(
+    "temagas-motion",
+    "false"
+  ) === "true";
+
+  $("reduceMotion").checked = reduced;
+
+  document.documentElement.classList.toggle(
+    "no-motion",
+    reduced
+  );
+}
+
+$("fontSize").addEventListener("change", (event) => {
+  const size = event.target.value;
+
+  saveSetting("temagas-font", size);
+
+  document.documentElement.style.setProperty(
+    "--lyrics-size",
+    `${size}px`
+  );
+});
+
+$("reduceMotion").addEventListener("change", (event) => {
+  const reduced = event.target.checked;
+
+  saveSetting("temagas-motion", String(reduced));
+
+  document.documentElement.classList.toggle(
+    "no-motion",
+    reduced
+  );
+});
+
+/* ======================================
+   МОДАЛЬНЫЕ ОКНА
+====================================== */
+
+document.querySelectorAll("[data-close]").forEach(button => {
+  button.addEventListener("click", () => {
+    const dialog = button.closest("dialog");
+
+    if (dialog === $("studioDialog") && busy) return;
+
+    dialog.close();
+  });
+});
+
+$("studioDialog").addEventListener("cancel", (event) => {
+  if (busy) {
+    event.preventDefault();
+  }
+});
+
+/* ======================================
+   ЗАПУСК
+====================================== */
+
+$("copyright").textContent =
+  `© ${new Date().getFullYear()} TEMAGAS`;
+
+applySettings();
+
+initializeFirebase();
